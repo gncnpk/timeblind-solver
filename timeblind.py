@@ -37,9 +37,10 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import deque
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 
 
 def run(cmd):
@@ -66,11 +67,13 @@ def fetch(source, out_dir):
 def probe(video):
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=r_frame_rate,duration",
+         "-show_entries", "stream=r_frame_rate,duration:format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", video],
         check=True, capture_output=True, text=True).stdout.split()
     num, den = out[0].split("/")
-    return float(num) / float(den), float(out[1])
+    fps = float(num) / float(den)
+    duration = next((float(x) for x in out[1:] if x != "N/A"), 0.0)
+    return fps, duration
 
 
 def extract(video, frames_dir, width, start=None, seconds=None):
@@ -99,6 +102,116 @@ def save(arr, path):
     a = normalize(arr) * 255
     Image.fromarray(a.astype(np.uint8)).save(path)
     print("wrote", path)
+
+
+SOBEL = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=np.float32)
+
+
+def gradients(img):
+    """Sobel gradients of a float32 grayscale array."""
+    from numpy.lib.stride_tricks import sliding_window_view
+    p = np.pad(img, 1, mode="edge")
+    w = sliding_window_view(p, (3, 3))
+    return (w * SOBEL).sum(axis=(-1, -2)), (w * SOBEL.T).sum(axis=(-1, -2))
+
+
+def blur(arr, radius):
+    return np.asarray(
+        Image.fromarray(arr.astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius)),
+        dtype=np.float32)
+
+
+def find_figure_box(mean):
+    """Locate the hidden figure from texture orientation.
+
+    In these clips the figure's fill texture runs in a different direction
+    than the background's. A structure tensor over the temporal mean gives
+    an orientation index per pixel; the figure forms the largest coherent
+    blob of one orientation. Returns a padded bounding box, or None.
+    The search skips the lower part of the frame, where burned-in captions
+    live and would otherwise win.
+    """
+    im = Image.fromarray(normalize(mean) * 255).convert("L")
+    if im.width > 720:
+        im = im.resize((720, int(720 * im.height / im.width)))
+    arr = np.asarray(im, dtype=np.float32)
+    gx, gy = gradients(arr)
+    scale = max(im.width / 720.0, 0.25)
+    jxx = blur(gx * gx / 64.0, 16 * scale)
+    jyy = blur(gy * gy / 64.0, 16 * scale)
+    ori = (jyy - jxx) / (jxx + jyy + 1e-6)
+
+    ds = 4
+    small = ori[::ds, ::ds]
+    mask_im = Image.fromarray(((small > 0.10) * 255).astype(np.uint8))
+    mask = np.asarray(mask_im.filter(ImageFilter.MaxFilter(15))) > 0
+    h, w = mask.shape
+    labels = np.zeros((h, w), dtype=np.int32)
+    best = None
+    current = 0
+    for y in range(h):
+        for x in range(w):
+            if not mask[y, x] or labels[y, x]:
+                continue
+            current += 1
+            queue = deque([(y, x)])
+            labels[y, x] = current
+            xs, ys = [], []
+            while queue:
+                cy, cx = queue.popleft()
+                xs.append(cx)
+                ys.append(cy)
+                for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    ny, nx = cy + dy, cx + dx
+                    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not labels[ny, nx]:
+                        labels[ny, nx] = current
+                        queue.append((ny, nx))
+            if len(xs) >= 200 and np.mean(ys) / h <= 0.55:
+                if best is None or len(xs) > best[0]:
+                    best = (len(xs), min(xs) * ds, min(ys) * ds, max(xs) * ds, max(ys) * ds)
+    if best is None:
+        return None
+    _, x0, y0, x1, y1 = best
+    pad_x, pad_y = int(0.05 * im.width), int(0.05 * im.height)
+    box_small = (max(0, x0 - pad_x), max(0, y0 - pad_y),
+                 min(im.width, x1 + pad_x), min(im.height, y1 + pad_y))
+    fx = mean.shape[1] / im.width
+    fy = mean.shape[0] / im.height
+    return tuple(int(v * s) for v, s in zip(box_small, (fx, fy, fx, fy)))
+
+
+def boxed_edges(mean, enhanced, prefix, out_dir):
+    """Draw the box around the figure and edge-detect inside it only.
+
+    Edge detection over the whole frame drowns in the background texture.
+    Inside the box, keeping only edges that run along the figure's fill
+    direction (horizontal stripes here) leaves the figure itself.
+    """
+    box = find_figure_box(mean)
+    if box is None:
+        print(f"no figure box found for {prefix}, skipping boxed edges")
+        return
+    bx0, by0, bx1, by1 = box
+    enh = (normalize(enhanced) * 255).astype(np.uint8)
+    crop = blur(enh[by0:by1, bx0:bx1].astype(np.float32), 2)
+    gx, gy = gradients(crop)
+    agx, agy = np.abs(gx), np.abs(gy)
+    edges = (agy > np.percentile(agy, 80)) & (agy > 1.8 * agx)
+    base = (normalize(mean) * 255 * 0.6).astype(np.uint8)
+    rgb = np.stack([base] * 3, axis=-1)
+    region = rgb[by0:by1, bx0:bx1]
+    region[edges] = [255, 50, 30]
+    rgb[by0:by1, bx0:bx1] = region
+    out = Image.fromarray(rgb)
+    draw = ImageDraw.Draw(out)
+    for i in range(4):
+        draw.rectangle([bx0 + i, by0 + i, bx1 - i, by1 - i], outline=(255, 50, 30))
+    path = os.path.join(out_dir, f"{prefix}_boxed.png")
+    out.save(path)
+    print("wrote", path)
+    crop_path = os.path.join(out_dir, f"{prefix}_boxed_crop.png")
+    out.crop((bx0, by0, bx1, by1)).save(crop_path)
+    print("wrote", crop_path)
 
 
 def enhance(diff, std, gamma):
@@ -167,7 +280,9 @@ def analyze(files, prefix, out_dir, gamma, window_frames=None, fps=30.0):
     save(diff, os.path.join(out_dir, f"{prefix}_diff.png"))
     save(mean, os.path.join(out_dir, f"{prefix}_mean.png"))
     save(std, os.path.join(out_dir, f"{prefix}_std.png"))
-    save(enhance(diff, std, gamma), os.path.join(out_dir, f"{prefix}_enhanced.png"))
+    enh = enhance(diff, std, gamma)
+    save(enh, os.path.join(out_dir, f"{prefix}_enhanced.png"))
+    boxed_edges(mean, enh, prefix, out_dir)
 
 
 def main():

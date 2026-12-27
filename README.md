@@ -23,6 +23,7 @@ Given a video, the solver:
 4. **Temporal standard deviation.** Maps how much each pixel varies over time, which separates the figure from the background when their brightness distributions overlap.
 5. **Enhanced map.** Raises the difference map to a power (`--gamma`, default 2.0) so strong change gets much brighter, and multiplies it by the temporal standard deviation so pixels that stay static for long periods go dark. Change over time is highlighted; anything that merely sits there is suppressed.
 6. **Windowed passes.** Repeats the difference accumulation in short windows (5 seconds by default), because a compilation video smears its figures together if you process it as one block. Find the right window first, then deep dive that segment at full resolution with `--segment`.
+7. **Boxed stripe edges.** Locates the figure automatically from texture orientation (a structure tensor over the temporal mean: the figure's fill runs in a different direction than the background's), draws a box around it, and runs edge detection inside the box only, keeping the edges that run along the figure's fill direction. Outside the box there is no edge detection, so the background texture cannot drown the figure. This is the clearest read of all when it lands.
 
 All statistics run in one streaming pass over the frames, so memory use stays flat regardless of video length.
 
@@ -51,6 +52,7 @@ Output lands in the output directory:
 * `whole_diff.png`, `whole_mean.png`, `whole_std.png`, `whole_enhanced.png` for the full video
 * `window_NN_TTTs_diff.png` per window, to locate which segment holds a figure
 * `segment_diff.png`, `segment_mean.png`, `segment_std.png`, `segment_enhanced.png` for a full resolution deep dive
+* `*_boxed.png` and `*_boxed_crop.png`: the figure boxed, with its fill-direction edges drawn in red inside the box
 
 Read the images with any viewer, or hand them to a vision model. A model that scored 0% on the video can usually read the recovered still immediately, which is rather the point.
 
