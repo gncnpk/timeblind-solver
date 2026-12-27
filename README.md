@@ -1,5 +1,7 @@
 # timeblind-solver
 
+> **AI agents:** read [SKILL.md](SKILL.md) first. It is the operating procedure for using this tool to read motion-only video, written for you.
+
 Recover words and figures that are hidden in video motion alone.
 
 Some videos contain figures that do not exist in any single frame. Every frame looks like moving static, but the region inside the figure behaves differently over time than the region outside it, so a human watching the motion reads the figure effortlessly. Video-language models cannot: they sample sparse still frames, and the information lives in the change between frames, which they discard.
