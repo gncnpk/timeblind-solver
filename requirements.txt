@@ -1,0 +1,4 @@
+numpy
+Pillow
+# Optional, only needed when the input is a URL:
+yt-dlp
